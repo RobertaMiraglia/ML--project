@@ -1,0 +1,153 @@
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torchvision import datasets, transforms
+from torch.utils.data import DataLoader
+import random
+import numpy as np
+
+# REPRODUCIBILITÀ
+torch.manual_seed(42)
+np.random.seed(42)
+random.seed(42)
+
+# LOGISTIC REGRESSION PER MNIST
+class LogisticRegression(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc = nn.Linear(28*28, 10)
+
+    def forward(self, x):
+        x = x.view(-1, 28*28)
+        return self.fc(x)
+
+
+# TRAINING
+def train(model, train_loader, epochs=10, lr=0.1):
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model.to(device)
+    optimizer = optim.SGD(model.parameters(), lr=lr)
+    loss_fn = nn.CrossEntropyLoss()
+    for _ in range(epochs):
+        model.train()
+        for x, y in train_loader:
+            x, y = x.to(device), y.to(device)
+            optimizer.zero_grad()
+            loss = loss_fn(model(x), y)
+            loss.backward()
+            optimizer.step()
+    return model
+
+# TEST
+def test(model, test_loader):
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model.to(device)
+    model.eval()
+    correct, total = 0, 0
+    with torch.no_grad():
+        for x, y in test_loader:
+            x, y = x.to(device), y.to(device)
+            out = model(x)
+            pred = out.argmax(dim=1)
+            correct += (pred == y).sum().item()
+            total += y.size(0)
+    return 100.0 * correct / total
+
+
+# FUSIONE LAYER-WISE
+def linear_merge(models):
+    new_state = {}
+    keys = models[0].state_dict().keys()
+    for k in keys:
+        new_state[k] = sum(m.state_dict()[k] for m in models)/len(models)
+    merged = LogisticRegression()
+    merged.load_state_dict(new_state)
+    return merged
+
+def slerp_layerwise(w1, w2, t):
+    merged = {}
+    for k in w1.keys():
+        w1_layer = w1[k]
+        w2_layer = w2[k]
+        norm1 = w1_layer.norm()
+        norm2 = w2_layer.norm()
+        w1n = w1_layer / (norm1 + 1e-8)
+        w2n = w2_layer / (norm2 + 1e-8)
+        dot = torch.clamp((w1n * w2n).sum(), -1.0, 1.0)
+        theta = torch.acos(dot)
+        if theta < 1e-5:
+            w = (1-t)*w1n + t*w2n
+        else:
+            w = (torch.sin((1-t)*theta)*w1n + torch.sin(t*theta)*w2n)/torch.sin(theta)
+        w = w * ((norm1+norm2)/2)
+        merged[k] = w
+    return merged
+
+def pairwise_slerp(models):
+    merged_state = models[0].state_dict()
+    for i in range(1, len(models)):
+        merged_state = slerp_layerwise(merged_state, models[i].state_dict(), t=1.0/(i+1))
+    merged = LogisticRegression()
+    merged.load_state_dict(merged_state)
+    return merged
+
+def spherical_barycenter(models, weights=None, steps=200, lr=0.05):
+    if weights is None:
+        weights = [1.0/len(models)]*len(models)
+    keys = models[0].state_dict().keys()
+    merged_state = {}
+    for k in keys:
+        ws = [m.state_dict()[k] for m in models]
+        w = sum(ws)/len(ws)
+        norm = w.norm()
+        w = w / (norm + 1e-8)
+        for _ in range(steps):
+            grad = torch.zeros_like(w)
+            for wi, alpha in zip(ws, weights):
+                wi_n = wi / (wi.norm() + 1e-8)
+                dot = torch.clamp((w*wi_n).sum(), -1.0, 1.0)
+                theta = torch.acos(dot)
+                if theta > 1e-5:
+                    grad += -alpha*theta*(wi_n - dot*w)
+            grad -= (grad*w).sum()*w
+            w = w - lr*grad
+            w = w / (w.norm() + 1e-8)
+        w = w*norm
+        merged_state[k] = w
+    merged = LogisticRegression()
+    merged.load_state_dict(merged_state)
+    return merged
+
+# MAIN
+def main():
+    transform = transforms.Compose([transforms.ToTensor()])
+    train_dataset = datasets.MNIST("./data", train=True, download=True, transform=transform)
+    test_dataset = datasets.MNIST("./data", train=False, download=True, transform=transform)
+
+    train_loader = DataLoader(train_dataset, batch_size=128, shuffle=True)
+    test_loader = DataLoader(test_dataset, batch_size=512)
+
+    # Allena 3 modelli
+    models = []
+    for i in range(3):
+        model = LogisticRegression()
+        model = train(model, train_loader, epochs=10, lr=0.1)
+        models.append(model)
+
+    # Accuracies singoli modelli
+    print("=== ACCURACY MODELLI INDIVIDUALI ===")
+    for i, m in enumerate(models):
+        print(f"Model {i+1}: {test(m, test_loader):.2f}%")
+
+    # Fusioni
+    lin = linear_merge(models)
+    slerp_m = pairwise_slerp(models)
+    bary = spherical_barycenter(models)
+
+    print("\n=== RISULTATI FUSIONE MODELLI ===")
+    print(f"Linear Interpolation Accuracy: {test(lin, test_loader):.2f}%")
+    print(f"Pairwise SLERP Accuracy: {test(slerp_m, test_loader):.2f}%")
+    print(f"Spherical Barycenter Accuracy: {test(bary, test_loader):.2f}%")
+
+if __name__ == "__main__":
+    main()
